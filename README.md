@@ -1,3 +1,24 @@
+# Dependency maintenance branch
+
+This branch builds from Vapor-Deployer v0.4.0 at `d64587b6e8f798728135ff325edd835628e56810`. The instructions below this section describe upstream. **Use the source build here.** The upstream installer, release binaries and self-updater do not include these changes.
+
+## Reproduce the isolated tests
+
+Use a fresh checkout, Python 3.10 or later, Git and Swift with Linux development dependencies. The test toolchain is Swift 6.4.4 on x86-64 Linux. Some dependencies require Swift tools 6.2. Run as an unprivileged user without production credentials. The first preparation and dependency fetch need access to GitHub.
+
+```sh
+python3 -IB prepare_mist.py
+swift test -j 3 --force-resolved-versions
+```
+
+The preparation step downloads only the pinned [Vapor-Mist revision](https://github.com/mottzi/Vapor-Mist/tree/e0aed0b87caa443c34ff2e1eead0c6d3ab69e04c) into temporary storage and keeps its manifest, sources and tests in `Vendor/Vapor-Mist`. It verifies the original manifest, changes the Swift Crypto requirement from 4.3.0 to 5.1.2 within major version 5 and verifies the resulting file tree. A repeat run checks that same tree. If verification fails, preserve local work and investigate in a fresh checkout. Keep this generated directory out of Git.
+
+The lockfile pins SwiftNIO 2.106.1, swift-nio-http2 1.47.0, swift-nio-ssl 2.39.1, swift-nio-extras 1.35.5, Swift Crypto 5.3.0 and MultipartKit 4.7.2. Compatibility changes include Vapor 4.122.4, swift-certificates 1.23.0 and AsyncHTTPClient 1.37.1. Keep the lockfile with the manifest and preparation script.
+
+The tests cover routing, multipart form encoding and decoding, embedded asset hashes, CLI boot decisions and manual configuration. Deployment, rollback, panel authentication and production readiness require separate integration testing.
+
+---
+
 <div align="center">
 
 <img width="200" alt="deployer" src="docs/github/deployer-logo.png" />

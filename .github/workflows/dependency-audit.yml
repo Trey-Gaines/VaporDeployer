@@ -1,0 +1,206 @@
+name: Swift dependency audit
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 13 * * 1'
+  push:
+    branches: [main]
+    paths:
+      - Package.swift
+      - Package.resolved
+      - prepare_mist.py
+      - .github/workflows/dependency-audit.yml
+  pull_request:
+    paths:
+      - Package.swift
+      - Package.resolved
+      - prepare_mist.py
+      - .github/workflows/dependency-audit.yml
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Read only the two pin files at the event SHA. Never run project code.
+      - name: Compare stable releases, revisions and published advisories
+        shell: python
+        env:
+          API_TOKEN: ${{ github.token }}
+        run: |
+          import base64, json, os, re, subprocess, time
+          from collections import defaultdict
+          from urllib.request import Request, urlopen
+
+          token = os.environ.pop("API_TOKEN", "")
+          problems, rows, updates = [], [], []
+          reviewed = defaultdict(list)
+
+          def api(path):
+              headers = {"Accept": "application/vnd.github+json"}
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              for attempt in range(3):
+                  try:
+                      with urlopen(Request("https://api.github.com/" + path, headers=headers), timeout=20) as r:
+                          return json.load(r)
+                  except OSError:
+                      if attempt == 2:
+                          raise
+                      time.sleep(3 ** attempt)
+
+          def pages(path):
+              page = 1
+              while True:
+                  batch = api(f"{path}&per_page=100&page={page}")
+                  if not isinstance(batch, list):
+                      raise ValueError("Unexpected API response")
+                  yield from batch
+                  if len(batch) < 100:
+                      return
+                  page += 1
+
+          def source(name):
+              path = f"repos/{os.environ['GITHUB_REPOSITORY']}/contents/{name}?ref={os.environ['GITHUB_SHA']}"
+              data = api(path)
+              if data["type"] != "file" or data["encoding"] != "base64":
+                  raise ValueError("Expected a small source file")
+              return base64.b64decode(data["content"]).decode()
+
+          def release(s):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", s):
+                  raise ValueError("Unsupported version")
+              parts = tuple(map(int, s.split(".")))
+              return parts if len(parts) == 3 else parts + (0,)
+
+          def affected(pin, spec, fix):
+              # Some maintainers give just a lower bound and a separate fixed range.
+              if not spec:
+                  raise ValueError("Missing advisory range")
+              spec = spec.replace(" ", "")
+              if re.fullmatch(r">=?[\d.]+", spec) and fix and fix.startswith(">="):
+                  spec += ",<" + fix[2:].strip()
+              # Swift closed and half-open ranges, including historic vendor notation.
+              pieces = spec.split(",")
+              spans = [re.fullmatch(r"([0-9.]+?)(?:-[a-z]+[.0-9]*)?(\.\.<|\.\.\.|-|<=)([0-9.]+)", p)
+                       for p in pieces]
+              if all(spans):
+                  return any(release(a) <= pin and (pin < release(b) if op == "..<" else pin <= release(b))
+                             for a, op, b in (m.groups() for m in spans))
+              checks = []
+              for clause in pieces:
+                  m = re.fullmatch(r"(>=|<=|>|<|=)?([0-9.]+)(-[a-z]+[.0-9]*)?", clause)
+                  if not m:
+                      raise ValueError("Unsupported advisory range")
+                  op, value, pre = m.groups()
+                  bound = release(value)
+                  # Every audited pin is stable, hence newer than its own prerelease.
+                  cmp = (pin > bound) - (pin < bound) or int(bool(pre))
+                  checks.append({">=": cmp >= 0, ">": cmp > 0, "<": cmp < 0,
+                                 "<=": cmp <= 0, "=": cmp == 0}[op or "="])
+              return all(checks)
+
+          def refs(repo):
+              out = subprocess.check_output(
+                  ["git", "ls-remote", "https://github.com/" + repo + ".git",
+                   "refs/tags/*", "refs/heads/dev"], text=True, timeout=35,
+                  env={"PATH": os.environ["PATH"], "GIT_TERMINAL_PROMPT": "0",
+                       "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+              return {ref: sha for sha, ref in (line.split() for line in out.splitlines())}
+
+          def notices(repo):
+              yield from reviewed[repo.lower()]
+              for item in pages(f"repos/{repo}/security-advisories?state=published"):
+                  if item.get("withdrawn_at"):
+                      continue
+                  if not item.get("vulnerabilities"):
+                      yield item["ghsa_id"], None, None
+                  for v in item.get("vulnerabilities") or []:
+                      yield item["ghsa_id"], v["vulnerable_version_range"], v.get("patched_versions")
+
+          def check(repo, version, sha):
+              pin = release(version) if version else None
+              current = version or sha[:12]
+              latest, findings = "Unknown", set()
+              try:
+                  ref = refs(repo)
+                  if pin:
+                      tags = {name[10:]: ref.get(name + "^{}", commit) for name, commit in ref.items()
+                              if re.fullmatch(r"refs/tags/v?[0-9]+\.[0-9]+\.[0-9]+", name)}
+                      newest = max(release(t.removeprefix("v")) for t in tags)
+                      latest = ".".join(map(str, newest))
+                      if sha not in {tags.get(version), tags.get("v" + version)}:
+                          problems.append(repo + " — pinned revision differs from release tag or tag missing")
+                      if newest > pin:
+                          updates.append(repo)
+                  else:
+                      head = ref["refs/heads/dev"]
+                      latest = "dev " + head[:12]
+                      if sha != head:
+                          updates.append(repo)
+              except Exception as exc:
+                  problems.append(f"{repo} — tag check failed ({type(exc).__name__})")
+              try:
+                  for ghsa, spec, fix in notices(repo):
+                      if not re.fullmatch(r"GHSA-[a-z0-9-]+", ghsa):
+                          raise ValueError("Invalid advisory ID")
+                      try:
+                          if pin is None or affected(pin, spec, fix):
+                              findings.add(ghsa)
+                      except ValueError:
+                          findings.add(ghsa)
+              except Exception as exc:
+                  problems.append(f"{repo} — incomplete advisory data ({type(exc).__name__})")
+              for ghsa in sorted(findings):
+                  problems.append(f"{repo} — review [{ghsa}](https://github.com/advisories/{ghsa})")
+              status = "Review" if any(p.startswith(repo + " ") for p in problems) else "No match"
+              change = "Review update" if repo in updates else "—"
+              rows.append(f"| [{repo}](https://github.com/{repo}) | {current} | {latest} | {change} | {status} |")
+
+          try:
+              for item in pages("advisories?ecosystem=swift&type=reviewed"):
+                  if item.get("withdrawn_at"):
+                      continue
+                  for v in item["vulnerabilities"]:
+                      key = v["package"]["name"].lower().removeprefix("https://").removeprefix("github.com/").removesuffix(".git")
+                      reviewed[key].append((item["ghsa_id"], v["vulnerable_version_range"], v.get("first_patched_version")))
+              if not reviewed:
+                  raise ValueError("Empty advisory feed")
+          except Exception as exc:
+              problems.append(f"Global Swift advisory check incomplete ({type(exc).__name__})")
+
+          lock = json.loads(source("Package.resolved"))
+          if lock["version"] != 3 or not lock["pins"]:
+              raise ValueError("Check the SwiftPM lockfile format")
+          for p in lock["pins"]:
+              m = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+?)\.git", p["location"])
+              state = p["state"]
+              if (not m or p["kind"] != "remoteSourceControl" or
+                  not re.fullmatch(r"[0-9a-f]{40}", state["revision"]) or
+                  not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", state.get("version", ""))):
+                  raise ValueError("New dependency format needs review")
+              check(m[1], state["version"], state["revision"])
+
+          # Mist is generated locally and absent from Package.resolved.
+          helper = source("prepare_mist.py")
+          mist = re.findall(r'^REVISION = "([0-9a-f]{40})"$', helper, re.M)
+          if len(mist) != 1 or 'UPSTREAM = "https://github.com/mottzi/Vapor-Mist.git"' not in helper:
+              raise ValueError("Review the changed Mist source")
+          check("mottzi/Vapor-Mist", None, mist[0])
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
+              print("## Swift dependency audit", file=report)
+              print(f"{len(rows)} pins · {len(updates)} possible updates · {len(problems)} checks requiring review", file=report)
+              print("\nStable tags can exceed project constraints. Mist tracks a reviewed commit against dev.", file=report)
+              print("GitHub published advisories and reviewed Swift notices are checked. Unknown ranges require review.\n", file=report)
+              for problem in problems:
+                  print("- " + problem, file=report)
+              print("\n| Repository | Pinned | Latest | Update | Advisories / integrity |", file=report)
+              print("|---|---|---|---|---|", *rows, sep="\n", file=report)
+          print(f"Checked {len(rows)} pins. {len(updates)} possible updates. {len(problems)} checks need review.")
+          if problems:
+              raise SystemExit("Open the job summary for advisories or incomplete checks.")

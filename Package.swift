@@ -1,4 +1,4 @@
-// swift-tools-version:6.0
+// swift-tools-version:6.2
 import PackageDescription
 
 let package = Package(
@@ -7,12 +7,11 @@ let package = Package(
         .macOS(.v14)
     ],
     dependencies: [
-        .package(url: "https://github.com/vapor/vapor.git", from: "4.110.1"),
+        .package(url: "https://github.com/vapor/vapor.git", from: "4.122.4"),
         .package(url: "https://github.com/vapor/leaf.git", from: "4.4.0"),
         .package(url: "https://github.com/vapor/fluent.git", from: "4.12.0"),
         .package(url: "https://github.com/vapor/fluent-sqlite-driver.git", from: "4.8.0"),
-        // .package(url: "https://github.com/mottzi/Vapor-Mist.git", from: "0.19.0"),
-        .package(url: "https://github.com/mottzi/Vapor-Mist.git", branch: "dev"),
+        .package(path: "Vendor/Vapor-Mist"),
         .package(url: "https://github.com/elementary-swift/elementary.git", from: "0.6.0"),
     ],
     targets: [
@@ -27,7 +26,14 @@ let package = Package(
                 .product(name: "Elementary", package: "elementary"),
             ],
         ),
-        .testTarget(name: "DeployerTests", dependencies: ["deployer"])
+        .testTarget(
+            name: "DeployerTests",
+            dependencies: [
+                "deployer",
+                .product(name: "Mist", package: "Vapor-Mist"),
+                .product(name: "Vapor", package: "vapor"),
+            ]
+        )
     ],
     swiftLanguageModes: [
         .v6
